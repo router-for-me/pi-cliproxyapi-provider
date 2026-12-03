@@ -206,7 +206,8 @@ From CPA catalog entry → pi model:
 | `input_modalities` | `input` (`text` / `image`) |
 | `supported_reasoning_levels[].effort` | `thinkingLevelMap` + `reasoning` |
 | `supports_reasoning_effort_updates` | `compat.supportsMidConvoEffort` |
-| `visibility: "hide"` | skipped |
+| `supports_decisions: true` | Codemode classifier using `openai-decisions` |
+| `visibility: "hide"` | skip chat model registration |
 
 Unsupported pi thinking levels are set to `null` so they are hidden in the UI. When available, prices are matched against canonical model entries in `models.dev`; `cost.tiers[].tier.size` becomes pi's `inputTokensAbove`, including thresholds such as `272000`. The legacy `context_over_200k` field is used only when no explicit tiers are present. Ambiguous reseller prices are not selected arbitrarily and fall back to zero. These are catalog/list prices, not a guarantee of CPA's own markup or billing.
 
