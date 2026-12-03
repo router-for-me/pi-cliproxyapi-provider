@@ -83,6 +83,7 @@ export interface CodexClientModel {
 	input_modalities?: string[];
 	supported_reasoning_levels?: CodexReasoningLevel[] | string[];
 	supports_reasoning_effort_updates?: boolean;
+	supports_decisions?: boolean;
 	default_service_tier?: string | null;
 	service_tiers?: Array<CodexServiceTier | string>;
 	additional_speed_tiers?: string[];
@@ -121,6 +122,7 @@ export interface PiProviderModel {
 	maxTokens: number;
 	thinkingLevelMap?: ThinkingLevelMap;
 	compat?: PiProviderModelCompat;
+	decisions?: true;
 	stale?: boolean;
 	lastSeenAt?: number;
 	staleSince?: number;
@@ -520,7 +522,7 @@ export function codexModelId(model: CodexClientModel): string {
 }
 
 export function supportsFastServiceTier(model: CodexClientModel): boolean {
-	return Array.isArray(model.service_tiers) && model.service_tiers.length > 0;
+	return model.supports_decisions !== true && Array.isArray(model.service_tiers) && model.service_tiers.length > 0;
 }
 
 export function supportsReasoningEffortUpdates(model: CodexClientModel): boolean {
@@ -536,7 +538,8 @@ export function toPiModel(
 	if (!id) {
 		return null;
 	}
-	if (String(model.visibility ?? "").toLowerCase() === "hide") {
+	const decisions = model.supports_decisions === true;
+	if (!decisions && String(model.visibility ?? "").toLowerCase() === "hide") {
 		return null;
 	}
 
@@ -579,6 +582,7 @@ export function toPiModel(
 		maxTokens,
 		thinkingLevelMap: buildThinkingLevelMap(efforts),
 		...(hasReasoning && supportsReasoningEffortUpdates(model) ? { compat: { supportsMidConvoEffort: true } } : {}),
+		...(decisions ? { decisions } : {}),
 	};
 }
 
