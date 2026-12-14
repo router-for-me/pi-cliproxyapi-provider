@@ -206,6 +206,7 @@ From CPA catalog entry → pi model:
 | `input_modalities` | `input` (`text` / `image`) |
 | `supported_reasoning_levels[].effort` | `thinkingLevelMap` + `reasoning` |
 | `supports_reasoning_effort_updates` | `compat.supportsMidConvoEffort` |
+| `apply_patch_tool_type: "freeform"` | `compat.supportsOpenAIGrammarTools` |
 | `supports_decisions: true` | Codemode classifier using `openai-decisions` |
 | `visibility: "hide"` | skip chat model registration |
 
@@ -218,6 +219,30 @@ For `gpt-` model IDs (ignoring case and surrounding whitespace), the provider se
 ## Cache-preserving thinking level changes
 
 Models whose catalog entry sets `supports_reasoning_effort_updates` (GPT-6 on CLIProxyAPI) get pi's cache-preserving mid-session thinking level changes, matching the behavior pi >=1.3.0 ships for the OpenAI provider, with placement following the OpenAI documentation: the effort of the first turn becomes the fixed request-level `reasoning.effort`, and each later change is carried by a `configuration_update` input item placed immediately before the user message it applies to, so switching levels mid-session keeps the prompt prefix — and the upstream prompt cache — intact instead of rewriting it. WebSocket `previous_response_id` continuation also survives level changes. Histories lacking initial recorded levels (for example, sessions started before this support landed) may still need one full-context request while the baseline is being established. The behavior requires a pi >=1.3.0 host (its shared Responses converter); on older hosts the plugin detects the missing support and falls back to the classic request-level effort.
+
+## OpenAI grammar tools (Codemode raw text)
+
+Models whose catalog entry advertises `apply_patch_tool_type: "freeform"` (native Codex models on CLIProxyAPI) automatically get `compat.supportsOpenAIGrammarTools: true`, matching pi's built-in `openai-codex` catalog. This lets grammar-constrained tools such as `codemode` use OpenAI `type: "custom"` Lark grammar inputs instead of falling back to JSON-escaped `function` arguments.
+
+Existing disk caches pick up the new flag on the next background startup refresh; run `/cliproxyapi-refresh` to apply it immediately after upgrading.
+
+If an upstream relay behind CLIProxyAPI rejects `type: "custom"` tools, disable it per model in `~/.pi/agent/models.json` via `modelOverrides` (provider-level `compat` does not override extension-registered models, whereas `modelOverrides` merges field-by-field and preserves `supportsMidConvoEffort`):
+
+```json
+{
+  "providers": {
+    "cliproxyapi": {
+      "modelOverrides": {
+        "gpt-6.3-astra": {
+          "compat": {
+            "supportsOpenAIGrammarTools": false
+          }
+        }
+      }
+    }
+  }
+}
+```
 
 The raw `models.dev` response is cached for 24 hours at `~/.pi/agent/tmp/models-dev-cache.json`. A fresh cache avoids the network request; an expired cache is refreshed with a three-second timeout, and stale data is retained if refresh fails. If neither the network nor a previous cache is available, pricing safely falls back to zero. A small explicit alias table covers known CLIProxyAPI variants such as `gemini-pro-agent` → `gemini-3.1-pro-preview`; unknown variants are not guessed.
 

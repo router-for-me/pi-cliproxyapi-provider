@@ -1627,6 +1627,257 @@ describe("mid-convo effort streams", () => {
 });
 
 describe("loadCliproxyCodexStreams", () => {
+	it("emits OpenAI custom grammar tools when compat.supportsOpenAIGrammarTools is enabled", async () => {
+		const streams = await loadCliproxyCodexStreams(["cliproxyapi"]);
+		const grammarTool = {
+			name: "codemode",
+			description: "Run JavaScript in a sandbox.",
+			parameters: {
+				type: "object",
+				required: ["code"],
+				properties: { code: { type: "string", description: "Raw JavaScript source." } },
+			},
+			constrainedSampling: {
+				type: "grammar",
+				variants: { openai_lark: "start: SOURCE\nSOURCE: /[\\s\\S]+/" },
+			},
+		};
+
+		const enabledCaptured: CapturedRequest[] = [];
+		const rawScript = 'const q = "hello\\nworld";\nreturn await tools.memory_search({ query: q });';
+		let turn = 0;
+		const customToolSseFetch = async (input: unknown, init?: RequestInit) => {
+			const rawBody = init?.body;
+			let text: string;
+			if (typeof rawBody === "string") {
+				text = rawBody;
+			} else if (rawBody instanceof Uint8Array) {
+				const { zstdDecompressSync } = await import("node:zlib");
+				text = zstdDecompressSync(rawBody).toString("utf8");
+			} else {
+				text = "{}";
+			}
+			enabledCaptured.push({ url: String(input), body: JSON.parse(text) });
+			turn += 1;
+			const events =
+				turn === 1
+					? [
+							{
+								type: "response.output_item.added",
+								output_index: 0,
+								item: {
+									type: "custom_tool_call",
+									id: "ctc_1",
+									call_id: "call_1",
+									name: "codemode",
+									input: "",
+								},
+							},
+							{
+								type: "response.custom_tool_call_input.delta",
+								output_index: 0,
+								delta: rawScript.slice(0, 24),
+							},
+							{
+								type: "response.custom_tool_call_input.delta",
+								output_index: 0,
+								delta: rawScript.slice(24),
+							},
+							{
+								type: "response.custom_tool_call_input.done",
+								output_index: 0,
+								input: rawScript,
+							},
+							{
+								type: "response.output_item.done",
+								output_index: 0,
+								item: {
+									type: "custom_tool_call",
+									id: "ctc_1",
+									call_id: "call_1",
+									name: "codemode",
+									input: rawScript,
+									status: "completed",
+								},
+							},
+							{
+								type: "response.completed",
+								response: {
+									id: "resp_ctc_1",
+									status: "completed",
+									output: [
+										{
+											type: "custom_tool_call",
+											id: "ctc_1",
+											call_id: "call_1",
+											name: "codemode",
+											input: rawScript,
+											status: "completed",
+										},
+									],
+									usage: {
+										input_tokens: 10,
+										output_tokens: 8,
+										total_tokens: 18,
+										input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+										output_tokens_details: { reasoning_tokens: 0 },
+									},
+								},
+							},
+						]
+					: [
+							{
+								type: "response.output_item.done",
+								output_index: 0,
+								item: {
+									type: "message",
+									id: "msg_ctc_2",
+									role: "assistant",
+									content: [{ type: "output_text", text: "done", annotations: [] }],
+									status: "completed",
+								},
+							},
+							{
+								type: "response.completed",
+								response: {
+									id: "resp_ctc_2",
+									status: "completed",
+									output: [
+										{
+											type: "message",
+											id: "msg_ctc_2",
+											role: "assistant",
+											content: [{ type: "output_text", text: "done", annotations: [] }],
+											status: "completed",
+										},
+									],
+									usage: {
+										input_tokens: 12,
+										output_tokens: 2,
+										total_tokens: 14,
+										input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+										output_tokens_details: { reasoning_tokens: 0 },
+									},
+								},
+							},
+						];
+			const payload = `${events.map((event) => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`;
+			return new Response(payload, { status: 200, headers: { "content-type": "text/event-stream" } });
+		};
+
+		const enabledModel = {
+			...midConvoModel(true),
+			compat: { supportsMidConvoEffort: true, supportsOpenAIGrammarTools: true },
+		} as any;
+		const firstTurn = await streams
+			.streamSimple(
+				enabledModel,
+				{
+					systemPrompt: "You are a test harness.",
+					tools: [grammarTool],
+					messages: [userMessage("run script")],
+				} as any,
+				{
+					apiKey: "sk-test",
+					transport: "sse",
+					reasoning: "low",
+					fetch: customToolSseFetch,
+					sessionId: "grammar-enabled-test",
+				} as any,
+			)
+			.result();
+
+		expect(firstTurn.errorMessage).toBeUndefined();
+		expect(enabledCaptured).toHaveLength(1);
+		expect(enabledCaptured[0].body.tools).toEqual([
+			{
+				type: "custom",
+				name: "codemode",
+				description: "Run JavaScript in a sandbox.",
+				format: {
+					type: "grammar",
+					syntax: "lark",
+					definition: "start: SOURCE\nSOURCE: /[\\s\\S]+/",
+				},
+			},
+		]);
+		const toolCallBlock = firstTurn.content.find((block: any) => block.type === "toolCall") as any;
+		expect(toolCallBlock).toMatchObject({
+			type: "toolCall",
+			name: "codemode",
+			arguments: { code: rawScript },
+		});
+
+		const secondTurn = await streams
+			.streamSimple(
+				enabledModel,
+				{
+					systemPrompt: "You are a test harness.",
+					tools: [grammarTool],
+					messages: [
+						userMessage("run script"),
+						firstTurn,
+						{
+							role: "toolResult",
+							toolCallId: toolCallBlock.id,
+							toolName: "codemode",
+							content: [{ type: "text", text: "ok" }],
+							isError: false,
+							timestamp: Date.now(),
+						},
+					],
+				} as any,
+				{
+					apiKey: "sk-test",
+					transport: "sse",
+					reasoning: "high",
+					fetch: customToolSseFetch,
+					sessionId: "grammar-enabled-test",
+				} as any,
+			)
+			.result();
+
+		expect(secondTurn.errorMessage).toBeUndefined();
+		expect(enabledCaptured).toHaveLength(2);
+		const replayedInput = enabledCaptured[1].body.input as Array<Record<string, any>>;
+		expect(replayedInput.find((item) => item.type === "custom_tool_call")).toMatchObject({
+			type: "custom_tool_call",
+			call_id: "call_1",
+			name: "codemode",
+			input: rawScript,
+		});
+		expect(replayedInput.find((item) => item.type === "custom_tool_call_output")).toMatchObject({
+			type: "custom_tool_call_output",
+			call_id: "call_1",
+			output: "ok",
+		});
+		expect(enabledCaptured[1].body.reasoning?.effort).toBe("low");
+		expect(configurationUpdates(enabledCaptured[1].body)).toEqual(["high"]);
+
+		const disabledCaptured: CapturedRequest[] = [];
+		const disabledResult = await streams
+			.streamSimple(
+				midConvoModel(true),
+				{
+					systemPrompt: "You are a test harness.",
+					tools: [grammarTool],
+					messages: [userMessage("run script")],
+				} as any,
+				{
+					apiKey: "sk-test",
+					transport: "sse",
+					reasoning: "high",
+					fetch: cannedSseFetch(disabledCaptured),
+					sessionId: "grammar-disabled-test",
+				} as any,
+			)
+			.result();
+
+		expect(disabledResult.errorMessage).toBeUndefined();
+		expect(disabledCaptured).toHaveLength(1);
+		expect(disabledCaptured[0].body.tools?.[0]?.type).toBe("function");
+	});
+
 	it("still loads the patched module from the installed package graph", async () => {
 		const streams = await loadCliproxyCodexStreams(["cliproxyapi"]);
 		expect(typeof streams.streamSimple).toBe("function");

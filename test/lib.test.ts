@@ -31,6 +31,7 @@ import {
 	resolveIdentity,
 	saveConfigFile,
 	supportsFastServiceTier,
+	supportsOpenAIGrammarTools,
 	supportsReasoningEffortUpdates,
 	toPiModel,
 	ZERO_COST,
@@ -206,6 +207,50 @@ describe("model mapping helpers", () => {
 			supports_reasoning_effort_updates: true,
 		});
 		expect(nonReasoning?.compat).toBeUndefined();
+	});
+
+	it("maps apply_patch_tool_type freeform to compat.supportsOpenAIGrammarTools", () => {
+		expect(supportsOpenAIGrammarTools({ apply_patch_tool_type: "freeform" })).toBe(true);
+		expect(supportsOpenAIGrammarTools({ apply_patch_tool_type: " Freeform " })).toBe(true);
+		expect(supportsOpenAIGrammarTools({ apply_patch_tool_type: "function" })).toBe(false);
+		expect(supportsOpenAIGrammarTools({ apply_patch_tool_type: null })).toBe(false);
+		expect(supportsOpenAIGrammarTools({})).toBe(false);
+		expect(supportsOpenAIGrammarTools({ apply_patch_tool_type: "freeform", supports_decisions: true })).toBe(false);
+
+		const gpt6 = toPiModel({
+			slug: "gpt-6.3-astra",
+			supported_reasoning_levels: [{ effort: "high" }],
+			supports_reasoning_effort_updates: true,
+			apply_patch_tool_type: "freeform",
+		});
+		expect(gpt6?.compat).toEqual({
+			supportsMidConvoEffort: true,
+			supportsOpenAIGrammarTools: true,
+		});
+
+		const gpt56 = toPiModel({
+			slug: "gpt-5.6-sol",
+			supported_reasoning_levels: [{ effort: "high" }],
+			supports_reasoning_effort_updates: false,
+			apply_patch_tool_type: "freeform",
+		});
+		expect(gpt56?.compat).toEqual({
+			supportsOpenAIGrammarTools: true,
+		});
+
+		const nonCodex = toPiModel({
+			slug: "claude-opus-5-5",
+			supported_reasoning_levels: [{ effort: "high" }],
+			apply_patch_tool_type: null,
+		});
+		expect(nonCodex?.compat).toBeUndefined();
+
+		const decisionClassifier = toPiModel({
+			slug: "decision-model",
+			supports_decisions: true,
+			apply_patch_tool_type: "freeform",
+		});
+		expect(decisionClassifier?.compat).toBeUndefined();
 	});
 
 	it("skips hide visibility and missing ids", () => {
