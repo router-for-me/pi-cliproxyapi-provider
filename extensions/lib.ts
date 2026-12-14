@@ -16,6 +16,7 @@ export type ThinkingLevelMap = Partial<
 // Local subset of pi OpenAIResponsesCompat; only the flags this plugin emits.
 export interface PiProviderModelCompat {
 	supportsMidConvoEffort?: boolean;
+	supportsOpenAIGrammarTools?: boolean;
 }
 
 export const DEFAULT_PROVIDER_ID = "cliproxyapi";
@@ -84,6 +85,7 @@ export interface CodexClientModel {
 	supported_reasoning_levels?: CodexReasoningLevel[] | string[];
 	supports_reasoning_effort_updates?: boolean;
 	supports_decisions?: boolean;
+	apply_patch_tool_type?: string | null;
 	default_service_tier?: string | null;
 	service_tiers?: Array<CodexServiceTier | string>;
 	additional_speed_tiers?: string[];
@@ -529,6 +531,14 @@ export function supportsReasoningEffortUpdates(model: CodexClientModel): boolean
 	return model.supports_reasoning_effort_updates === true;
 }
 
+export function supportsOpenAIGrammarTools(model: CodexClientModel): boolean {
+	return (
+		model.supports_decisions !== true &&
+		typeof model.apply_patch_tool_type === "string" &&
+		model.apply_patch_tool_type.trim().toLowerCase() === "freeform"
+	);
+}
+
 export function toPiModel(
 	model: CodexClientModel,
 	costCatalog?: ModelsDevCostCatalog,
@@ -572,6 +582,14 @@ export function toPiModel(
 			: undefined) ??
 		DEFAULT_MAX_TOKENS;
 
+	const compat: PiProviderModelCompat = {};
+	if (hasReasoning && supportsReasoningEffortUpdates(model)) {
+		compat.supportsMidConvoEffort = true;
+	}
+	if (supportsOpenAIGrammarTools(model)) {
+		compat.supportsOpenAIGrammarTools = true;
+	}
+
 	return {
 		id,
 		name: (model.display_name ?? model.name ?? id).trim() || id,
@@ -581,7 +599,7 @@ export function toPiModel(
 		contextWindow,
 		maxTokens,
 		thinkingLevelMap: buildThinkingLevelMap(efforts),
-		...(hasReasoning && supportsReasoningEffortUpdates(model) ? { compat: { supportsMidConvoEffort: true } } : {}),
+		...(Object.keys(compat).length > 0 ? { compat } : {}),
 		...(decisions ? { decisions } : {}),
 	};
 }
