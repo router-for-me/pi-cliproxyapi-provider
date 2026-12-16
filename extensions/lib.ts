@@ -626,6 +626,7 @@ export async function fetchCodexModels(
 	apiKey: string,
 	timeoutMs = MODELS_REQUEST_TIMEOUT_MS,
 	signal?: AbortSignal,
+	allowUnrecognizedCatalog = false,
 ): Promise<CodexClientModel[]> {
 	const timeoutSignal = AbortSignal.timeout(timeoutMs);
 	const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
@@ -637,33 +638,34 @@ export async function fetchCodexModels(
 		signal: requestSignal,
 	});
 
-	// Login validation only requires HTTP 200; non-2xx means credentials/baseUrl failed.
-	if (!response.ok) {
+	if (!response.ok || (!allowUnrecognizedCatalog && response.status !== 200)) {
 		const body = await response.text().catch(() => "");
 		throw new ModelsHttpError(response.status, response.statusText, body);
 	}
 
-	// Status 200 is enough for success, even when the catalog is empty or non-JSON.
-	let payload: unknown;
-	try {
-		payload = await response.json();
-	} catch {
-		return [];
-	}
+	const payload: unknown = await response.json().catch(() => undefined);
+	const catalog = payload && typeof payload === "object" ? (payload as CodexClientModelsResponse) : undefined;
+	const models = Array.isArray(payload)
+		? (payload as CodexClientModel[])
+		: Array.isArray(catalog?.models)
+			? catalog.models
+			: Array.isArray(catalog?.data)
+				? catalog.data
+				: undefined;
+	if (allowUnrecognizedCatalog) return models ?? [];
 
-	if (Array.isArray(payload)) {
-		return payload as CodexClientModel[];
+	requestSignal.throwIfAborted();
+	if (
+		!models ||
+		(catalog && "error" in catalog) ||
+		!models.every((model) => {
+			const id = model?.slug ?? model?.id;
+			return typeof id === "string" && id.trim().length > 0;
+		})
+	) {
+		throw new Error("Invalid models catalog response.");
 	}
-	if (payload && typeof payload === "object") {
-		const obj = payload as CodexClientModelsResponse;
-		if (Array.isArray(obj.models)) {
-			return obj.models;
-		}
-		if (Array.isArray(obj.data)) {
-			return obj.data;
-		}
-	}
-	return [];
+	return models;
 }
 
 export interface ResolvedModelsResult {
@@ -958,13 +960,14 @@ export async function loadMappedModels(
 	timeoutOrFastMode: number | boolean = MODELS_REQUEST_TIMEOUT_MS,
 	agentDir?: string,
 	signal?: AbortSignal,
+	allowUnrecognizedCatalog = false,
 ): Promise<MappedModels> {
 	const pricingEnabled = typeof timeoutOrFastMode === "boolean";
 	const effectiveFastMode = typeof timeoutOrFastMode === "boolean" ? timeoutOrFastMode : false;
 	const timeoutMs = typeof timeoutOrFastMode === "number" ? timeoutOrFastMode : MODELS_REQUEST_TIMEOUT_MS;
 	const endpoints = resolveEndpoints(baseUrlInput);
 	const [remoteModels, costCatalog] = await Promise.all([
-		fetchCodexModels(endpoints.modelsUrl, apiKey, timeoutMs, signal),
+		fetchCodexModels(endpoints.modelsUrl, apiKey, timeoutMs, signal, allowUnrecognizedCatalog),
 		pricingEnabled ? fetchModelsDevCostMap(agentDir, false, signal) : Promise.resolve(undefined),
 	]);
 	const models = remoteModels
@@ -1092,6 +1095,7 @@ export async function resolveMappedModels(
 		replaceCache?: boolean;
 		fastMode?: boolean;
 		signal?: AbortSignal;
+		allowUnrecognizedCatalog?: boolean;
 		shouldCommit?: () => boolean;
 		staleTtlMs?: number;
 	} = {},
@@ -1106,7 +1110,14 @@ export async function resolveMappedModels(
 		}
 	}
 
-	const fresh = await loadMappedModels(baseUrlInput, apiKey, options.fastMode, agentDir, options.signal);
+	const fresh = await loadMappedModels(
+		baseUrlInput,
+		apiKey,
+		options.fastMode,
+		agentDir,
+		options.signal,
+		options.allowUnrecognizedCatalog,
+	);
 	const { merged } = mergeModelsWithExistingCache(
 		options.replaceCache ? null : existingCache,
 		fresh,

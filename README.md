@@ -185,7 +185,7 @@ When the provider loads (including session resume):
 1. If a cache exists for the configured `baseUrl`, its models are registered immediately. A remote query to `{root}/v1/models?client_version=pi` then runs in the background; on success, the cache is rewritten and the registered model list is refreshed. If the query fails, the existing cache remains active.
 2. If no matching cache exists, the remote query runs synchronously. On success, the cache is written and the fetched models are registered. If it fails, startup logs a warning and no models are registered until the proxy responds.
 
-Use `/cliproxyapi-refresh` to force an immediate remote refresh of the model catalog.
+After a successful refresh, the extension checks for catalog changes in the background every five minutes. A failed check leaves the last good list in place and uses the existing recovery backoff. A valid empty list follows the same stale-model retention policy as any other catalog; `/cliproxyapi-refresh` replaces the list immediately. Pending checks stop when the session closes.
 
 ### Refresh commands
 

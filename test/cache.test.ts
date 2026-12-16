@@ -427,6 +427,40 @@ describe("resolveMappedModels cache behavior", () => {
 		}
 	});
 
+	it.each([
+		{ payload: [] },
+		{ payload: { models: [] } },
+		{ payload: { data: [] } },
+	])("honors an explicit empty catalog ($payload)", async ({ payload }) => {
+		const agentDir = tempAgentDir();
+		const baseUrl = "http://127.0.0.1:8317";
+		saveModelsCache(agentDir, createMappedModels({ models: [createModel("last-good")] }));
+		const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(payload));
+
+		try {
+			const { loaded } = await resolveMappedModels(agentDir, baseUrl, "fixture-key", { forceRefresh: true });
+			expect(loaded.models.map(({ id, stale }) => [id, stale])).toEqual([["last-good", true]]);
+			await resolveMappedModels(agentDir, baseUrl, "fixture-key", { replaceCache: true });
+			expect(loadModelsCache(agentDir, baseUrl)?.models).toEqual([]);
+		} finally {
+			fetchMock.mockRestore();
+		}
+	});
+
+	it("does not let an invalid manual refresh erase the cache", async () => {
+		const agentDir = tempAgentDir();
+		const baseUrl = "http://127.0.0.1:8317";
+		saveModelsCache(agentDir, createMappedModels({ models: [createModel("last-good")] }));
+		const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("<html>Sign in</html>"));
+
+		try {
+			await expect(resolveMappedModels(agentDir, baseUrl, "fixture-key", { replaceCache: true })).rejects.toThrow();
+			expect(loadModelsCache(agentDir, baseUrl)?.models.map(({ id }) => id)).toEqual(["last-good"]);
+		} finally {
+			fetchMock.mockRestore();
+		}
+	});
+
 	it("retains a model from an 8-day old cache when it first goes missing", () => {
 		const eightDaysMs = 8 * 24 * 60 * 60 * 1000;
 		const eightDaysAgo = 1_000_000_000;
@@ -502,8 +536,7 @@ describe("provider startup cache behavior", () => {
 
 			try {
 				const startup = providerExtension(pi);
-				await waitForAsyncRefresh();
-				expect(fetchMock).toHaveBeenCalledTimes(2);
+				await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
 				releaseRemote(
 					new Response(JSON.stringify({ models: [createCodexModel("startup-remote")] }), { status: 200 }),
 				);
@@ -1172,6 +1205,164 @@ describe("provider startup cache behavior", () => {
 				delete process.env.CLIPROXYAPI_FAST;
 				vi.useRealTimers();
 				fetchMock.mockRestore();
+			}
+		});
+	});
+});
+
+describe("healthy-session catalog refresh", () => {
+	const baseUrl = "http://127.0.0.1:8317";
+	const refreshDelayMs = 5 * 60_000;
+
+	it("refreshes the registered catalog without model requests and keeps the stale retention policy", async () => {
+		await withTempAgentDir(async (agentDir) => {
+			writeConfig(agentDir, { baseUrl, apiKey: "fixture-key" });
+			saveModelsCache(agentDir, createMappedModels({ models: [createModel("a")] }));
+			vi.useFakeTimers();
+			let models = ["a"];
+			const requests: Array<[string, string | null]> = [];
+			const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+				if (String(input).includes("models.dev")) return Response.json({});
+				requests.push([String(input), new Headers(init?.headers).get("Authorization")]);
+				return Response.json({ models: models.map((id) => createCodexModel(id)) });
+			});
+			const { pi, emit } = createPiMock();
+			const registeredIds = () =>
+				vi
+					.mocked(pi.registerProvider)
+					.mock.calls.at(-1)?.[1]
+					.models?.map(({ id }) => id);
+
+			try {
+				await providerExtension(pi);
+				await emit("session_start", { reason: "startup" }, { ui: { notify: vi.fn() } });
+				await vi.advanceTimersByTimeAsync(refreshDelayMs - 1);
+				expect(registeredIds()).toEqual(["a"]);
+				expect(requests).toHaveLength(1);
+
+				models = ["a", "b"];
+				await vi.advanceTimersByTimeAsync(1);
+				expect(registeredIds()).toEqual(["a", "b"]);
+				expect(requests[1]).toEqual([`${baseUrl}/v1/models?client_version=pi`, "Bearer fixture-key"]);
+
+				models = ["b"];
+				await vi.advanceTimersByTimeAsync(refreshDelayMs);
+				expect(registeredIds()).toEqual(["b", "a"]);
+				expect(loadModelsCache(agentDir, baseUrl)?.models.map(({ id, stale }) => [id, stale])).toEqual([
+					["b", false],
+					["a", true],
+				]);
+				expect(requests).toHaveLength(3);
+
+				await vi.advanceTimersByTimeAsync(60_000 - 1);
+				expect(requests).toHaveLength(3);
+				vi.setSystemTime(Date.now() + DEFAULT_MODEL_STALE_TTL_MS);
+				await vi.advanceTimersByTimeAsync(1);
+				expect(registeredIds()).toEqual(["b"]);
+				expect(requests).toHaveLength(4);
+				await vi.advanceTimersByTimeAsync(refreshDelayMs - 1);
+				expect(requests).toHaveLength(4);
+				await emit("session_shutdown");
+				await vi.advanceTimersByTimeAsync(refreshDelayMs);
+				expect(requests).toHaveLength(4);
+			} finally {
+				await emit("session_shutdown");
+				fetchMock.mockRestore();
+				vi.useRealTimers();
+			}
+		});
+	});
+
+	it.each(["manual refresh", "shutdown"])("discards a pending health check after %s", async (action) => {
+		await withTempAgentDir(async (agentDir) => {
+			writeConfig(agentDir, { baseUrl, apiKey: "fixture-key" });
+			vi.useFakeTimers();
+			let release: (response: Response) => void = () => undefined;
+			const pending = new Promise<Response>((resolve) => {
+				release = resolve;
+			});
+			const signals: Array<AbortSignal | null | undefined> = [];
+			const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+				if (String(input).includes("models.dev")) return Response.json({});
+				signals.push(init?.signal);
+				if (signals.length === 2) return pending;
+				return Response.json({ models: [createCodexModel(signals.length === 1 ? "initial" : "manual")] });
+			});
+			const { pi, commands, emit } = createPiMock();
+
+			try {
+				await providerExtension(pi);
+				await vi.advanceTimersByTimeAsync(refreshDelayMs);
+				expect(signals).toHaveLength(2);
+				if (action === "manual refresh") {
+					const context = { ui: { notify: vi.fn() } } as unknown as ExtensionCommandContext;
+					await commands.get("cliproxyapi-refresh")?.handler("", context);
+				} else {
+					await emit("session_shutdown");
+				}
+				expect(signals[1]?.aborted).toBe(true);
+				const registrations = vi.mocked(pi.registerProvider).mock.calls.length;
+				release(Response.json({ models: [createCodexModel("late")] }));
+				await vi.advanceTimersByTimeAsync(0);
+				expect(pi.registerProvider).toHaveBeenCalledTimes(registrations);
+				expect(loadModelsCache(agentDir, baseUrl)?.models.map(({ id }) => id)).toEqual([
+					action === "shutdown" ? "initial" : "manual",
+				]);
+				await vi.advanceTimersByTimeAsync(refreshDelayMs);
+				expect(signals).toHaveLength(action === "shutdown" ? 2 : 4);
+			} finally {
+				await emit("session_shutdown");
+				fetchMock.mockRestore();
+				vi.useRealTimers();
+			}
+		});
+	});
+
+	it.each([
+		["HTML", () => new Response("<html>Sign in</html>")],
+		["truncated JSON", () => new Response('{"models":[{"slug":"a"}')],
+		["unexpected JSON", () => Response.json({ message: "not a catalog" })],
+		["error envelope", () => Response.json({ models: [], error: "unauthorized" })],
+		["partial content", () => Response.json({ models: [] }, { status: 206 })],
+		["malformed row", () => Response.json({ models: [{ slug: "a" }, {}] })],
+		["unauthorized", () => Response.json({ models: [] }, { status: 401 })],
+		[
+			"timeout",
+			() => {
+				throw new DOMException("Request timed out", "TimeoutError");
+			},
+		],
+	] as const)("preserves the last good catalog on %s and recovers on the existing retry timer", async (_label, fail) => {
+		await withTempAgentDir(async (agentDir) => {
+			writeConfig(agentDir, { baseUrl, apiKey: "fixture-key" });
+			vi.useFakeTimers();
+			let requests = 0;
+			const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+				if (String(input).includes("models.dev")) return Response.json({});
+				requests++;
+				if (requests === 2) return fail();
+				return Response.json({ models: [createCodexModel("a"), ...(requests > 2 ? [createCodexModel("b")] : [])] });
+			});
+			const { pi, emit } = createPiMock();
+
+			try {
+				await providerExtension(pi);
+				const cacheBefore = readFileSync(join(agentDir, MODELS_CACHE_FILE_NAME), "utf8");
+				const registrations = vi.mocked(pi.registerProvider).mock.calls.length;
+				await vi.advanceTimersByTimeAsync(refreshDelayMs);
+				expect(requests).toBe(2);
+				expect(readFileSync(join(agentDir, MODELS_CACHE_FILE_NAME), "utf8")).toBe(cacheBefore);
+				expect(pi.registerProvider).toHaveBeenCalledTimes(registrations);
+
+				await vi.advanceTimersByTimeAsync(60_000);
+				expect(requests).toBe(3);
+				expect(loadModelsCache(agentDir, baseUrl)?.models.map(({ id }) => id)).toEqual(["a", "b"]);
+				await vi.advanceTimersByTimeAsync(refreshDelayMs - 60_000);
+				expect(requests).toBe(3);
+			} finally {
+				await emit("session_shutdown");
+				fetchMock.mockRestore();
+				vi.useRealTimers();
 			}
 		});
 	});
