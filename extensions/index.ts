@@ -85,6 +85,7 @@ interface RefreshResult {
 
 export const DEFAULT_AUTO_RECOVERY_DELAY_MS = 60_000;
 export const MAX_AUTO_RECOVERY_DELAY_MS = 300_000;
+const CATALOG_REFRESH_DELAY_MS = 5 * 60_000;
 
 export interface RecoverySnapshot {
 	action: () => Promise<unknown>;
@@ -95,13 +96,13 @@ export interface RecoverySnapshot {
 class ModelRefreshCoordinator {
 	private generation = 0;
 	private activeController: AbortController | undefined;
-	private recoveryTimer: NodeJS.Timeout | undefined;
+	private refreshTimer: NodeJS.Timeout | undefined;
 	private recoveryAttempt = 0;
-	private activeRecovery: RecoverySnapshot | undefined;
+	private activeRefresh: RecoverySnapshot | undefined;
 	private stopped = false;
 
 	begin(): { generation: number; signal: AbortSignal } {
-		this.clearRecoveryTimer();
+		this.clearRefreshTimer();
 		this.activeController?.abort();
 		const controller = new AbortController();
 		this.activeController = controller;
@@ -118,72 +119,54 @@ class ModelRefreshCoordinator {
 		baseDelayMs = DEFAULT_AUTO_RECOVERY_DELAY_MS,
 		maxDelayMs = MAX_AUTO_RECOVERY_DELAY_MS,
 	): void {
+		const delayMs = Math.min(baseDelayMs * 1.5 ** this.recoveryAttempt, maxDelayMs);
+		this.restoreRefresh({ action, attempt: this.recoveryAttempt + 1, delayMs });
+	}
+
+	scheduleRefresh(action: () => Promise<unknown>): void {
+		this.restoreRefresh({ action, attempt: 0, delayMs: CATALOG_REFRESH_DELAY_MS });
+	}
+
+	snapshotRefresh(): RecoverySnapshot | undefined {
+		return this.activeRefresh;
+	}
+
+	restoreRefresh(snapshot: RecoverySnapshot): void {
 		if (this.stopped) return;
-		this.clearRecoveryTimer();
-		const delay = Math.min(baseDelayMs * 1.5 ** this.recoveryAttempt, maxDelayMs);
-		this.recoveryAttempt += 1;
-		this.activeRecovery = { action, attempt: this.recoveryAttempt, delayMs: delay };
-
-		this.recoveryTimer = setTimeout(() => {
-			this.recoveryTimer = undefined;
-			if (this.stopped) return;
-			void action().catch((error) => {
-				const message = error instanceof Error ? error.message : String(error);
-				if (message.includes("is stale after session replacement or reload")) {
-					this.clearRecovery();
-					return;
-				}
-				// Suppressed: logging this into the TUI corrupts the display.
-				// The refresh path already reschedules the next attempt.
-			});
-		}, delay);
-		this.recoveryTimer.unref?.();
-	}
-
-	snapshotRecovery(): RecoverySnapshot | undefined {
-		if (!this.stopped && this.activeRecovery) {
-			return { ...this.activeRecovery };
-		}
-		return undefined;
-	}
-
-	restoreRecovery(snapshot: RecoverySnapshot): void {
-		if (this.stopped || !snapshot) return;
-		this.clearRecoveryTimer();
+		this.clearRefreshTimer();
 		this.recoveryAttempt = snapshot.attempt;
-		this.activeRecovery = snapshot;
-		this.recoveryTimer = setTimeout(() => {
-			this.recoveryTimer = undefined;
+		this.activeRefresh = snapshot;
+		this.refreshTimer = setTimeout(() => {
+			this.refreshTimer = undefined;
 			if (this.stopped) return;
 			void snapshot.action().catch((error) => {
 				const message = error instanceof Error ? error.message : String(error);
 				if (message.includes("is stale after session replacement or reload")) {
-					this.clearRecovery();
+					this.clearRefresh();
 					return;
 				}
-				// Suppressed: logging this into the TUI corrupts the display.
-				// The refresh path already reschedules the next attempt.
+				// The refresh path already reschedules; logging here would corrupt the TUI.
 			});
 		}, snapshot.delayMs);
-		this.recoveryTimer.unref?.();
+		this.refreshTimer.unref?.();
 	}
 
-	clearRecoveryTimer(): void {
-		if (this.recoveryTimer) {
-			clearTimeout(this.recoveryTimer);
-			this.recoveryTimer = undefined;
+	private clearRefreshTimer(): void {
+		if (this.refreshTimer) {
+			clearTimeout(this.refreshTimer);
+			this.refreshTimer = undefined;
 		}
 	}
 
-	clearRecovery(): void {
-		this.clearRecoveryTimer();
+	clearRefresh(): void {
+		this.clearRefreshTimer();
 		this.recoveryAttempt = 0;
-		this.activeRecovery = undefined;
+		this.activeRefresh = undefined;
 	}
 
 	stop(): void {
 		this.stopped = true;
-		this.clearRecovery();
+		this.clearRefresh();
 		this.activeController?.abort();
 		this.activeController = undefined;
 		this.generation += 1;
@@ -336,6 +319,8 @@ async function configureAndRegister(options: {
 	const refresh = refreshCoordinator.begin();
 	const { loaded } = await resolveMappedModels(agentDir, baseUrlInput, apiKey, {
 		forceRefresh: true,
+		// Keep the existing HTTP 200 login validation contract.
+		allowUnrecognizedCatalog: true,
 		fastMode: fastMode.isEnabled(),
 		signal: refresh.signal,
 		shouldCommit: () => refreshCoordinator.isCurrent(refresh.generation),
@@ -418,7 +403,7 @@ function createOAuthHandlers(options: {
 				});
 
 				callbacks.onProgress?.("Validating credentials via models endpoint...");
-				const previousRecovery = refreshCoordinator.snapshotRecovery();
+				const previousRefresh = refreshCoordinator.snapshotRefresh();
 				try {
 					const result = await configureAndRegister({
 						pi,
@@ -437,8 +422,8 @@ function createOAuthHandlers(options: {
 					logInfo(`login ok: registered ${result.modelCount} models from ${result.modelsUrl}`);
 					return buildOAuthCredentials(baseUrlInput, apiKey);
 				} catch (error) {
-					if (previousRecovery) {
-						refreshCoordinator.restoreRecovery(previousRecovery);
+					if (previousRefresh) {
+						refreshCoordinator.restoreRefresh(previousRefresh);
 					}
 					const message = error instanceof Error ? error.message : String(error);
 					logWarn(`login validation failed: ${message}`);
@@ -929,15 +914,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	});
 	fastFooter.register(pi);
 
-	const scheduleActiveRecovery = (): void => {
-		modelRefreshCoordinator.scheduleRecovery(async () => {
-			const activeConn = resolveConnection(agentDir, identity.providerId);
-			if (!activeConn) {
-				modelRefreshCoordinator.clearRecovery();
-				return;
-			}
-			await registerConfiguredProvider(activeConn, { forceRefresh: true });
-		}, DEFAULT_AUTO_RECOVERY_DELAY_MS);
+	const refreshActiveConnection = async (): Promise<void> => {
+		const activeConnection = resolveConnection(agentDir, identity.providerId);
+		if (!activeConnection) {
+			modelRefreshCoordinator.clearRefresh();
+			return;
+		}
+		await registerConfiguredProvider(activeConnection, { forceRefresh: true });
 	};
 
 	const handleRefreshOutcome = (loaded: MappedModels): void => {
@@ -948,10 +931,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			if (activeContext) {
 				checkAndNotifyStaleModel(activeContext);
 			}
-			scheduleActiveRecovery();
+			modelRefreshCoordinator.scheduleRecovery(refreshActiveConnection);
 		} else {
 			notifiedStaleModelId = undefined;
-			modelRefreshCoordinator.clearRecovery();
+			modelRefreshCoordinator.scheduleRefresh(refreshActiveConnection);
 		}
 	};
 
@@ -1083,11 +1066,11 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			if (!modelRefreshCoordinator.isCurrent(refresh.generation)) return undefined;
 			const message = error instanceof Error ? error.message : String(error);
 			if (message.includes("is stale after session replacement or reload")) {
-				modelRefreshCoordinator.clearRecovery();
+				modelRefreshCoordinator.clearRefresh();
 				return undefined;
 			}
 			if (options.forceRefresh) {
-				scheduleActiveRecovery();
+				modelRefreshCoordinator.scheduleRecovery(refreshActiveConnection);
 			}
 			throw error;
 		}
