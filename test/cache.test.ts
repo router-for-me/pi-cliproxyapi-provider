@@ -517,6 +517,53 @@ describe("provider startup cache behavior", () => {
 		});
 	});
 
+	it("registers Decisions aliases from supports_decisions and caches the capability", async () => {
+		await withTempAgentDir(async (agentDir) => {
+			const baseUrl = "http://127.0.0.1:8317/proxy";
+			writeConfig(agentDir, { baseUrl, apiKey: "key" });
+			const models = [
+				{
+					...createCodexModel("ticket-router", true),
+					supports_decisions: true,
+					context_window: 872_000,
+					input_modalities: ["text", "image"],
+					visibility: "hide",
+				},
+				{
+					...createCodexModel("chat-decisions", true),
+					cpa_capabilities: { decisions: true },
+				},
+			];
+			const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+				if (String(input).includes("models.dev")) return Response.json({});
+				return Response.json({ models });
+			});
+			const { pi, emit } = createPiMock();
+
+			try {
+				await providerExtension(pi);
+				const [, config] = vi.mocked(pi.registerProvider).mock.calls.at(-1)!;
+				expect(config.models?.map(({ id, type }) => [id, type])).toEqual([
+					["ticket-router", "classifier"],
+					["chat-decisions", undefined],
+				]);
+				expect(config.models?.[0]).toMatchObject({
+					api: "openai-decisions",
+					baseUrl: `${baseUrl}/v1/`,
+					contextWindow: 872_000,
+					input: ["text", "image"],
+				});
+				expect(config.classifiers?.["openai-decisions"]?.classify).toBeTypeOf("function");
+				const diskCache = loadModelsCache(agentDir, baseUrl);
+				expect(diskCache?.models[0].decisions).toBe(true);
+				expect(diskCache?.fastModelIds).toEqual(["chat-decisions"]);
+			} finally {
+				await emit("session_shutdown");
+				fetchMock.mockRestore();
+			}
+		});
+	});
+
 	it("uses the cache immediately and refreshes the model list in the background", async () => {
 		await withTempAgentDir(async (agentDir) => {
 			writeConfig(agentDir, { baseUrl: "http://127.0.0.1:8317", apiKey: "key" });
@@ -623,12 +670,14 @@ describe("provider startup cache behavior", () => {
 			saveModelsCache(agentDir, cached, 1);
 
 			const fetchMock = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("network down"));
+			const warnMock = vi.spyOn(console, "warn").mockImplementation(() => {});
 			const { pi } = createPiMock();
 
 			try {
 				await expect(providerExtension(pi)).resolves.toBeUndefined();
 				await waitForAsyncRefresh();
 				expect(fetchMock).toHaveBeenCalledTimes(2);
+				expect(warnMock).not.toHaveBeenCalledWith(expect.stringContaining("failed to refresh cached models"));
 
 				const callsWithModels = (
 					(pi.registerProvider as ReturnType<typeof vi.fn>).mock.calls as Array<
@@ -640,6 +689,7 @@ describe("provider startup cache behavior", () => {
 				expect(diskCache?.models[0].id).toBe("startup-fallback");
 			} finally {
 				fetchMock.mockRestore();
+				warnMock.mockRestore();
 			}
 		});
 	});

@@ -6,6 +6,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { readStoredCredential } from "@earendil-works/pi-coding-agent";
+import type { FastPreference } from "./fast.ts";
 
 // Local shape matching pi ThinkingLevelMap; avoid hard runtime peer imports here.
 export type ThinkingLevelMap = Partial<
@@ -15,6 +16,7 @@ export type ThinkingLevelMap = Partial<
 // Local subset of pi OpenAIResponsesCompat; only the flags this plugin emits.
 export interface PiProviderModelCompat {
 	supportsMidConvoEffort?: boolean;
+	supportsOpenAIGrammarTools?: boolean;
 }
 
 export const DEFAULT_PROVIDER_ID = "cliproxyapi";
@@ -41,7 +43,7 @@ export interface CliproxyConfigFile {
 	apiKey?: string;
 	providerId?: string;
 	providerName?: string;
-	fast?: boolean;
+	fast?: FastPreference;
 	pause?: boolean;
 }
 
@@ -82,6 +84,8 @@ export interface CodexClientModel {
 	input_modalities?: string[];
 	supported_reasoning_levels?: CodexReasoningLevel[] | string[];
 	supports_reasoning_effort_updates?: boolean;
+	supports_decisions?: boolean;
+	apply_patch_tool_type?: string | null;
 	default_service_tier?: string | null;
 	service_tiers?: Array<CodexServiceTier | string>;
 	additional_speed_tiers?: string[];
@@ -120,6 +124,7 @@ export interface PiProviderModel {
 	maxTokens: number;
 	thinkingLevelMap?: ThinkingLevelMap;
 	compat?: PiProviderModelCompat;
+	decisions?: true;
 	stale?: boolean;
 	lastSeenAt?: number;
 	staleSince?: number;
@@ -312,7 +317,8 @@ export function isModelReferencedAsDefault(
 	return false;
 }
 
-export function saveConfigFile(agentDir: string, config: CliproxyConfigFile): void {
+/** Merge the config update and return the previous values for callers that need to roll back. */
+export function saveConfigFile(agentDir: string, config: CliproxyConfigFile): CliproxyConfigFile {
 	const configPath = join(agentDir, CONFIG_FILE_NAME);
 	mkdirSync(dirname(configPath), { recursive: true });
 
@@ -322,6 +328,7 @@ export function saveConfigFile(agentDir: string, config: CliproxyConfigFile): vo
 		...config,
 	};
 	writeFileSync(configPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+	return existing;
 }
 
 export function loadModelsCache(agentDir: string, baseUrlInput: string): ModelsCacheFile | null {
@@ -397,8 +404,8 @@ export function parseBooleanSetting(value: string): boolean | undefined {
 	}
 }
 
-/** Resolve the Fast preference from env, then cliproxyapi.json, then false. */
-export function resolveFastDefault(agentDir: string): boolean {
+/** Resolve the speed preference from the boolean env override, then config, then false. */
+export function resolveFastDefault(agentDir: string): FastPreference {
 	const envValue = firstNonEmpty(process.env.CLIPROXYAPI_FAST);
 	if (envValue !== undefined) {
 		const parsed = parseBooleanSetting(envValue);
@@ -412,8 +419,8 @@ export function resolveFastDefault(agentDir: string): boolean {
 	if (file.fast === undefined) {
 		return false;
 	}
-	if (typeof file.fast !== "boolean") {
-		throw new Error(`${CONFIG_FILE_NAME} field "fast" must be a boolean`);
+	if (typeof file.fast !== "boolean" && file.fast !== "ultrafast") {
+		throw new Error(`${CONFIG_FILE_NAME} field "fast" must be a boolean or "ultrafast"`);
 	}
 	return file.fast;
 }
@@ -517,11 +524,19 @@ export function codexModelId(model: CodexClientModel): string {
 }
 
 export function supportsFastServiceTier(model: CodexClientModel): boolean {
-	return Array.isArray(model.service_tiers) && model.service_tiers.length > 0;
+	return model.supports_decisions !== true && Array.isArray(model.service_tiers) && model.service_tiers.length > 0;
 }
 
 export function supportsReasoningEffortUpdates(model: CodexClientModel): boolean {
 	return model.supports_reasoning_effort_updates === true;
+}
+
+export function supportsOpenAIGrammarTools(model: CodexClientModel): boolean {
+	return (
+		model.supports_decisions !== true &&
+		typeof model.apply_patch_tool_type === "string" &&
+		model.apply_patch_tool_type.trim().toLowerCase() === "freeform"
+	);
 }
 
 export function toPiModel(
@@ -533,7 +548,8 @@ export function toPiModel(
 	if (!id) {
 		return null;
 	}
-	if (String(model.visibility ?? "").toLowerCase() === "hide") {
+	const decisions = model.supports_decisions === true;
+	if (!decisions && String(model.visibility ?? "").toLowerCase() === "hide") {
 		return null;
 	}
 
@@ -566,6 +582,14 @@ export function toPiModel(
 			: undefined) ??
 		DEFAULT_MAX_TOKENS;
 
+	const compat: PiProviderModelCompat = {};
+	if (hasReasoning && supportsReasoningEffortUpdates(model)) {
+		compat.supportsMidConvoEffort = true;
+	}
+	if (supportsOpenAIGrammarTools(model)) {
+		compat.supportsOpenAIGrammarTools = true;
+	}
+
 	return {
 		id,
 		name: (model.display_name ?? model.name ?? id).trim() || id,
@@ -575,7 +599,8 @@ export function toPiModel(
 		contextWindow,
 		maxTokens,
 		thinkingLevelMap: buildThinkingLevelMap(efforts),
-		...(hasReasoning && supportsReasoningEffortUpdates(model) ? { compat: { supportsMidConvoEffort: true } } : {}),
+		...(Object.keys(compat).length > 0 ? { compat } : {}),
+		...(decisions ? { decisions } : {}),
 	};
 }
 

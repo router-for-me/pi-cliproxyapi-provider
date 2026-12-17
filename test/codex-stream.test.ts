@@ -2,8 +2,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import type { Context, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+	adaptContextForModule,
+	adaptTranscriptContext,
 	computePatchedModuleCachePath,
 	hasNativeMidConvoEffort,
 	loadCliproxyCodexStreams,
@@ -41,6 +44,7 @@ function writeFile(path: string, contents: string): void {
 }
 
 const CODEX_RELATIVE = join("node_modules", "@earendil-works", "pi-ai", "dist", "api", "openai-codex-responses.js");
+const CODEX_FLAT_RELATIVE = join("node_modules", "@earendil-works", "pi-ai", "dist", "openai-codex-responses.js");
 
 function failingResolveSpecifier(): string {
 	throw Object.assign(new Error("Cannot find package '@earendil-works/pi-ai'"), { code: "ERR_MODULE_NOT_FOUND" });
@@ -98,6 +102,18 @@ describe("wellKnownCodexModuleCandidates", () => {
 				"@earendil-works",
 				"pi-coding-agent",
 				CODEX_RELATIVE,
+			),
+			join("/home/user", ".pi", "runtime", CODEX_RELATIVE),
+			join("/home/user", ".pi", "runtime", CODEX_FLAT_RELATIVE),
+			join("/home/user", ".pi", "runtime", "node_modules", "@earendil-works", "pi-coding-agent", CODEX_RELATIVE),
+			join(
+				"/home/user",
+				".pi",
+				"runtime",
+				"node_modules",
+				"@earendil-works",
+				"pi-coding-agent",
+				CODEX_FLAT_RELATIVE,
 			),
 			join("/home/user", ".bun", "install", "global", CODEX_RELATIVE),
 			join(
@@ -259,6 +275,202 @@ describe("resolveOriginalCodexModulePath", () => {
 		);
 
 		expect(resolveCodexModuleFromNodeEntry(wrapper)).toBe(codexModule);
+	});
+
+	it("resolves HOME/.pi/runtime flat dist/openai-codex-responses.js when subagent starts outside runtime tree", () => {
+		const home = tempDir("pi-cpa-runtime-home-");
+		const subagentRunner = join(home, ".pi", "agent", "npm", "node_modules", "pi-subagents", "dist", "runner.js");
+		const runtimeCodex = join(
+			home,
+			".pi",
+			"runtime",
+			"node_modules",
+			"@earendil-works",
+			"pi-ai",
+			"dist",
+			"openai-codex-responses.js",
+		);
+		writeFile(subagentRunner, "export {}\n");
+		writeFile(runtimeCodex, "export {}\n");
+
+		const resolved = resolveOriginalCodexModulePath({
+			resolveSpecifier: failingResolveSpecifier,
+			nodeEntry: subagentRunner,
+			homeDirectory: home,
+		});
+
+		expect(resolved.path).toBe(runtimeCodex);
+		expect(resolved.dir).toBe(dirname(runtimeCodex));
+	});
+
+	it("resolves multi-argument join(homedir(), '.pi', 'runtime', ...) and USERPROFILE wrapper scripts with flat dist layout", () => {
+		const home = tempDir("pi-cpa-home-join-");
+		const userProfile = tempDir("pi-cpa-userprofile-join-");
+		const runtimeCli = join(
+			home,
+			".pi",
+			"runtime",
+			"node_modules",
+			"@earendil-works",
+			"pi-coding-agent",
+			"dist",
+			"cli.js",
+		);
+		const runtimeCodex = join(
+			home,
+			".pi",
+			"runtime",
+			"node_modules",
+			"@earendil-works",
+			"pi-ai",
+			"dist",
+			"openai-codex-responses.js",
+		);
+		const profileCli = join(
+			userProfile,
+			".pi",
+			"runtime",
+			"node_modules",
+			"@earendil-works",
+			"pi-coding-agent",
+			"dist",
+			"cli.js",
+		);
+		const profileCodex = join(
+			userProfile,
+			".pi",
+			"runtime",
+			"node_modules",
+			"@earendil-works",
+			"pi-ai",
+			"dist",
+			"openai-codex-responses.js",
+		);
+		const homedirWrapper = join(home, "bin", "pi-homedir");
+		const envHomeWrapper = join(home, "bin", "pi-env-home");
+		const userProfileWrapper = join(home, "bin", "pi-userprofile");
+		writeFile(runtimeCli, "export {}\n");
+		writeFile(runtimeCodex, "export {}\n");
+		writeFile(profileCli, "export {}\n");
+		writeFile(profileCodex, "export {}\n");
+		writeFile(
+			homedirWrapper,
+			`import { homedir } from "node:os";\nimport { join } from "node:path";\nconst entry = join(homedir(), ".pi", "runtime", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");\nawait import(entry);\n`,
+		);
+		writeFile(
+			envHomeWrapper,
+			`import { join } from "node:path";\nconst entry = join(process.env.HOME, ".pi", "runtime", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");\nawait import(entry);\n`,
+		);
+		writeFile(
+			userProfileWrapper,
+			`import { join } from "node:path";\nconst entry = join(process.env.USERPROFILE, ".pi", "runtime", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");\nawait import(entry);\n`,
+		);
+
+		const prevHome = process.env.HOME;
+		const prevUserProfile = process.env.USERPROFILE;
+		try {
+			process.env.HOME = home;
+			process.env.USERPROFILE = home;
+			expect(resolveCodexModuleFromNodeEntry(homedirWrapper)).toBe(runtimeCodex);
+
+			process.env.HOME = home;
+			process.env.USERPROFILE = userProfile;
+			expect(resolveCodexModuleFromNodeEntry(envHomeWrapper)).toBe(runtimeCodex);
+			expect(resolveCodexModuleFromNodeEntry(userProfileWrapper)).toBe(profileCodex);
+		} finally {
+			if (prevHome === undefined) {
+				delete process.env.HOME;
+			} else {
+				process.env.HOME = prevHome;
+			}
+			if (prevUserProfile === undefined) {
+				delete process.env.USERPROFILE;
+			} else {
+				process.env.USERPROFILE = prevUserProfile;
+			}
+		}
+	});
+
+	it("resolves physical pi-ai module when Pi >=1.5 aliases @earendil-works/pi-ai to pi-ai-extension-view.js", () => {
+		const hostRoot = tempDir("pi-cpa-pi15-root-");
+		const runnerRoot = tempDir("pi-cpa-pi15-runner-");
+		const extensionView = join(
+			hostRoot,
+			"node_modules",
+			"@earendil-works",
+			"pi-coding-agent",
+			"dist",
+			"core",
+			"extensions",
+			"pi-ai-extension-view.js",
+		);
+		const hostCodex = join(
+			hostRoot,
+			"node_modules",
+			"@earendil-works",
+			"pi-ai",
+			"dist",
+			"api",
+			"openai-codex-responses.js",
+		);
+		const subagentRunner = join(runnerRoot, "subagent-runner", "runner.js");
+		writeFile(extensionView, "export {}\n");
+		writeFile(hostCodex, "export {}\n");
+		writeFile(subagentRunner, "export {}\n");
+
+		const resolvedSpecifiers: string[] = [];
+		const resolved = resolveOriginalCodexModulePath({
+			nodeEntry: subagentRunner,
+			homeDirectory: tempDir("pi-cpa-empty-home-"),
+			resolveSpecifier: (specifier) => {
+				resolvedSpecifiers.push(specifier);
+				if (specifier === "@earendil-works/pi-ai") {
+					return pathToFileURL(extensionView).href;
+				}
+				throw Object.assign(new Error(`Cannot find module '${specifier}'`), { code: "ERR_MODULE_NOT_FOUND" });
+			},
+		});
+
+		expect(resolvedSpecifiers).toContain("@earendil-works/pi-ai");
+		expect(resolved.path).toBe(hostCodex);
+	});
+
+	it("resolves managed Pi installation under HOME/.pi/agent/install/releases/<current-version> and launcher script", () => {
+		const home = tempDir("pi-cpa-managed-home-");
+		const runnerRoot = tempDir("pi-cpa-managed-runner-");
+		const subagentRunner = join(runnerRoot, "runner.js");
+		const managedLauncher = join(home, ".pi", "agent", "bin", "pi");
+		const managedVersionFile = join(home, ".pi", "agent", "install", "current-version");
+		const managedPackageJson = join(home, ".pi", "agent", "install", "releases", "1.5.0", "package.json");
+		const managedCodex = join(
+			home,
+			".pi",
+			"agent",
+			"install",
+			"releases",
+			"1.5.0",
+			"node_modules",
+			"@earendil-works",
+			"pi-ai",
+			"dist",
+			"api",
+			"openai-codex-responses.js",
+		);
+		writeFile(subagentRunner, "export {}\n");
+		writeFile(managedLauncher, "#!/bin/sh\n");
+		writeFile(managedVersionFile, "1.5.0\n");
+		writeFile(managedPackageJson, "{}\n");
+		writeFile(managedCodex, "export {}\n");
+
+		expect(resolveCodexModuleFromNodeEntry(managedLauncher)).toBe(managedCodex);
+
+		const resolved = resolveOriginalCodexModulePath({
+			resolveSpecifier: failingResolveSpecifier,
+			nodeEntry: subagentRunner,
+			homeDirectory: home,
+		});
+
+		expect(resolved.path).toBe(managedCodex);
 	});
 });
 
@@ -574,6 +786,10 @@ function systemMessage(): any {
 
 function userMessage(text: string): any {
 	return { role: "user", content: [{ type: "text", text }], timestamp: Date.now() };
+}
+
+function developerItem(text: string) {
+	return { type: "message", role: "developer", content: [{ type: "input_text", text }] };
 }
 
 function configurationUpdates(body: Record<string, any>): string[] {
@@ -922,6 +1138,205 @@ describe("reshapeConfigurationUpdates", () => {
 	});
 });
 
+describe("GPT Responses prompt caching", () => {
+	const systemPrompt = "  Follow the project's rules.\n\n";
+	const sseOptions = (captured: CapturedRequest[]): SimpleStreamOptions => ({
+		apiKey: "sk-test",
+		transport: "sse",
+		fetch: cannedSseFetch(captured),
+		sessionId: "gpt-prompt-test",
+	});
+
+	it.each([
+		{ id: "  GpT-6-sol  ", prompt: systemPrompt, developer: systemPrompt },
+		{ id: "gpt-6-sol", prompt: " \n\t", developer: "You are a helpful assistant." },
+		{ id: "custom-gpt-6-sol", prompt: systemPrompt, developer: undefined },
+	])("serializes the base prompt for $id", async ({ id, prompt, developer }) => {
+		const streams = await loadCliproxyCodexStreams();
+		const captured: CapturedRequest[] = [];
+		const result = await streams
+			.streamSimple(
+				{ ...midConvoModel(false), id },
+				{
+					systemPrompt: prompt,
+					messages: [userMessage("question")],
+					tools: [{ name: "read", description: "Read a file", parameters: { type: "object", properties: {} } }],
+				},
+				sseOptions(captured),
+			)
+			.result();
+
+		expect(result.errorMessage).toBeUndefined();
+		expect(captured).toHaveLength(1);
+		const { body } = captured[0];
+		expect(body.model).toBe(id);
+		expect(body.prompt_cache_key).toBe("gpt-prompt-test");
+		expect(body.tools).toEqual([expect.objectContaining({ type: "function", name: "read" })]);
+		const user = { role: "user", content: [{ type: "input_text", text: "question" }] };
+		if (developer === undefined) {
+			expect(body.instructions).toBe(prompt);
+			expect(body.input).toEqual([user]);
+		} else {
+			expect(body).not.toHaveProperty("instructions");
+			expect(body.input).toEqual([developerItem(developer), user]);
+		}
+	});
+
+	it.each(["priority", "ultrafast"] as const)("applies %s before the caller's SSE payload hook", async (tier) => {
+		const streams = await loadCliproxyCodexStreams(["cliproxyapi"], { resolveServiceTier: () => tier });
+		const captured: CapturedRequest[] = [];
+		const leading = [developerItem("first rule"), developerItem("second rule")];
+		const update = developerItem("mid-session rule");
+		const result = await streams
+			.stream(
+				{ ...midConvoModel(false), id: "other-model" },
+				{ messages: [userMessage("first"), userMessage("second")] },
+				{
+					...sseOptions(captured),
+					onPayload: async (payload) => {
+						const body = payload as Record<string, any>;
+						expect(body.service_tier).toBe(tier);
+						const [first, second] = body.input;
+						return {
+							...body,
+							model: "gpt-hook-model",
+							instructions: systemPrompt,
+							service_tier: "default",
+							input: [...leading, first, update, second],
+						};
+					},
+				},
+			)
+			.result();
+
+		expect(result.errorMessage).toBeUndefined();
+		const { body } = captured[0];
+		expect(body.model).toBe("gpt-hook-model");
+		expect(body.service_tier).toBe("default");
+		expect(body).not.toHaveProperty("instructions");
+		expect(body.input).toEqual([
+			developerItem(systemPrompt),
+			...leading,
+			{ role: "user", content: [{ type: "input_text", text: "first" }] },
+			update,
+			{ role: "user", content: [{ type: "input_text", text: "second" }] },
+		]);
+	});
+
+	it("restores the base prompt before an existing transcript developer message when a hook deletes instructions", async () => {
+		const streams = await loadCliproxyCodexStreams();
+		const captured: CapturedRequest[] = [];
+		const extra = "Keep answers concise.";
+		const result = await streams
+			.rawStreamSimple(
+				{ ...midConvoModel(false), compat: { supportsMidConvoSystemMessages: true } },
+				{
+					messages: [
+						{ ...systemMessage(), content: systemPrompt },
+						{ ...systemMessage(), content: extra },
+						userMessage("question"),
+					],
+				},
+				{
+					...sseOptions(captured),
+					onPayload: (payload) => {
+						const body = payload as Record<string, any>;
+						delete body.instructions;
+						return { ...body, input: body.input.map((item: object) => ({ ...item })) };
+					},
+				},
+			)
+			.result();
+
+		expect(result.errorMessage).toBeUndefined();
+		const { body } = captured[0];
+		expect(body).not.toHaveProperty("instructions");
+		expect(body.input).toEqual([
+			developerItem(systemPrompt),
+			{ role: "developer", content: extra },
+			{ role: "user", content: [{ type: "input_text", text: "question" }] },
+		]);
+	});
+
+	const additionalTools = { type: "additional_tools", role: "developer", tools: [] };
+	const explicitDeveloper = developerItem(systemPrompt);
+	const implicitDeveloper = { role: "developer", content: systemPrompt };
+	it.each([
+		{ name: "instructions are deleted", remove: true, prefix: [], expected: [developerItem(systemPrompt)] },
+		{
+			name: "instructions are unset and a developer-role tool item leads",
+			prefix: [additionalTools],
+			expected: [developerItem(systemPrompt), additionalTools],
+		},
+		{
+			name: "the base is moved to a typed developer message",
+			prefix: [explicitDeveloper],
+			expected: [explicitDeveloper],
+		},
+		{
+			name: "the base is moved to an untyped developer message",
+			prefix: [implicitDeveloper],
+			expected: [implicitDeveloper],
+		},
+	])("preserves a base prompt after an in-place hook when $name", async ({ remove, prefix, expected }) => {
+		const streams = await loadCliproxyCodexStreams();
+		const captured: CapturedRequest[] = [];
+		const result = await streams
+			.rawStreamSimple(
+				midConvoModel(false),
+				{ systemPrompt, messages: [userMessage("question")] },
+				{
+					...sseOptions(captured),
+					onPayload: (payload) => {
+						const body = payload as Record<string, any>;
+						if (remove) delete body.instructions;
+						else body.instructions = undefined;
+						body.input.unshift(...prefix);
+					},
+				},
+			)
+			.result();
+
+		expect(result.errorMessage).toBeUndefined();
+		const { body } = captured[0];
+		expect(body).not.toHaveProperty("instructions");
+		expect(body.input).toEqual([...expected, { role: "user", content: [{ type: "input_text", text: "question" }] }]);
+	});
+
+	it("keeps text input supplied by a raw stream payload hook", async () => {
+		const streams = await loadCliproxyCodexStreams();
+		const captured: CapturedRequest[] = [];
+		const result = await streams
+			.rawStream(
+				midConvoModel(false),
+				{ messages: [] },
+				{
+					...sseOptions(captured),
+					onPayload: (payload) => ({ ...(payload as object), instructions: systemPrompt, input: "question" }),
+				},
+			)
+			.result();
+
+		expect(result.errorMessage).toBeUndefined();
+		const { body } = captured[0];
+		expect(body).not.toHaveProperty("instructions");
+		expect(body.input).toEqual([
+			developerItem(systemPrompt),
+			{ role: "user", content: [{ type: "input_text", text: "question" }] },
+		]);
+	});
+
+	it("can recover verbatim legacy text without changing the classic adaptation", () => {
+		const context = {
+			messages: [
+				{ ...systemMessage(), content: [{ type: "text", text: systemPrompt }], sections: { rule: " rule " } },
+			],
+		};
+		expect(adaptContextForModule(context, false).systemPrompt).toBe("Follow the project's rules.\n\nrule");
+		expect(adaptTranscriptContext(context, true).systemPrompt).toBe(`${systemPrompt}\n\n rule `);
+	});
+});
+
 describe("mid-convo effort streams", () => {
 	it("promotes the first effort to the request level and keeps later changes before their user message", async () => {
 		const streams = await loadCliproxyCodexStreams(["cliproxyapi"]);
@@ -1084,7 +1499,7 @@ describe("mid-convo effort streams", () => {
 		expect(configurationUpdates(captured[0].body)).toEqual([]);
 	});
 
-	it("keeps websocket cached continuation across a thinking level change", async () => {
+	it("continues websocket on reasoning changes but resends full input on a developer prompt or model change", async () => {
 		const sentFrames: Array<Record<string, any>> = [];
 		let connections = 0;
 		class FakeWebSocket extends EventTarget {
@@ -1145,45 +1560,58 @@ describe("mid-convo effort streams", () => {
 		(globalThis as any).WebSocket = FakeWebSocket;
 		process.env.CLIPROXYAPI_TRANSPORT = "websocket-cached";
 		try {
-			const streams = await loadCliproxyCodexStreams(["cliproxyapi"]);
+			const streams = await loadCliproxyCodexStreams(["cliproxyapi"], { resolveServiceTier: () => "ultrafast" });
 			try {
 				const model = midConvoModel(true);
 				const sessionId = `ws-mid-convo-${Date.now()}`;
-				const first = await streams
-					.streamSimple(model, { messages: [systemMessage(), userMessage("first question")] }, {
-						apiKey: "sk-test",
-						reasoning: "low",
-						sessionId,
-					} as any)
-					.result();
+				const history: Context["messages"] = [];
+				let prompt = "You are a test harness.";
+				const turn = async (question: string, reasoning: "low" | "high", turnModel = model) => {
+					history.push(userMessage(question));
+					const context = { systemPrompt: prompt, messages: history };
+					const result = await streams
+						.streamSimple(turnModel, context, { apiKey: "sk-test", sessionId, reasoning })
+						.result();
+					expect(result.errorMessage).toBeUndefined();
+					expect(result.providerThinkingLevel).toBe(reasoning);
+					history.push(result);
+					const frame = sentFrames.at(-1)!;
+					expect(frame).not.toHaveProperty("instructions");
+					expect(frame.prompt_cache_key).toBe(sessionId);
+					expect(frame.service_tier).toBe("ultrafast");
+					return frame;
+				};
 
-				expect(first.errorMessage).toBeUndefined();
-				expect(first.providerThinkingLevel).toBe("low");
-				expect(sentFrames).toHaveLength(1);
-				expect(sentFrames[0].type).toBe("response.create");
-				expect(sentFrames[0].reasoning?.effort).toBe("low");
-				expect(configurationUpdates(sentFrames[0])).toEqual([]);
-				expect(sentFrames[0].previous_response_id).toBeUndefined();
+				const first = await turn("first question", "low");
+				expect(first.type).toBe("response.create");
+				expect(first.reasoning?.effort).toBe("low");
+				expect(configurationUpdates(first)).toEqual([]);
+				expect(first).not.toHaveProperty("previous_response_id");
+				expect(first.input[0]).toEqual(developerItem(prompt));
+				expect(wireUserItemIndex(first, "first question")).toBe(1);
 
-				const second = await streams
-					.streamSimple(
-						model,
-						{ messages: [systemMessage(), userMessage("first question"), first, userMessage("second question")] },
-						{ apiKey: "sk-test", reasoning: "high", sessionId } as any,
-					)
-					.result();
+				const second = await turn("second question", "high");
+				expect(second.previous_response_id).toBe("resp_ws_1");
+				expect(second.reasoning?.effort).toBe("low");
+				expect(second.input).toHaveLength(2);
+				expect(configurationUpdates(second)).toEqual(["high"]);
+				expect(wireUserItemIndex(second, "second question")).toBe(1);
 
-				expect(second.errorMessage).toBeUndefined();
-				expect(second.providerThinkingLevel).toBe("high");
+				prompt = "A changed base prompt.";
+				const third = await turn("third question", "high");
+				const fourth = await turn("fourth question", "high", { ...model, id: "gpt-other-model" });
+				expect(fourth.model).toBe("gpt-other-model");
+				for (const [frame, latestQuestion] of [
+					[third, "third question"],
+					[fourth, "fourth question"],
+				] as const) {
+					expect(frame).not.toHaveProperty("previous_response_id");
+					expect(frame.input[0]).toEqual(developerItem(prompt));
+					expect(wireUserItemIndex(frame, "first question")).toBe(1);
+					expect(wireUserItemIndex(frame, latestQuestion)).toBe(frame.input.length - 1);
+				}
+				expect(sentFrames).toHaveLength(4);
 				expect(connections).toBe(1);
-				expect(sentFrames).toHaveLength(2);
-				expect(sentFrames[1].previous_response_id).toBe("resp_ws_1");
-				expect(sentFrames[1].reasoning?.effort).toBe("low");
-				expect(configurationUpdates(sentFrames[1])).toEqual(["high"]);
-				const updateIndex = configurationUpdateIndices(sentFrames[1])[0];
-				expect(wireUserItemIndex(sentFrames[1], "second question")).toBe(updateIndex + 1);
-				expect(JSON.stringify(sentFrames[1].input)).toContain("second question");
-				expect(JSON.stringify(sentFrames[1].input)).not.toContain("first question");
 			} finally {
 				streams.closeOpenAICodexWebSocketSessions();
 			}
@@ -1199,6 +1627,257 @@ describe("mid-convo effort streams", () => {
 });
 
 describe("loadCliproxyCodexStreams", () => {
+	it("emits OpenAI custom grammar tools when compat.supportsOpenAIGrammarTools is enabled", async () => {
+		const streams = await loadCliproxyCodexStreams(["cliproxyapi"]);
+		const grammarTool = {
+			name: "codemode",
+			description: "Run JavaScript in a sandbox.",
+			parameters: {
+				type: "object",
+				required: ["code"],
+				properties: { code: { type: "string", description: "Raw JavaScript source." } },
+			},
+			constrainedSampling: {
+				type: "grammar",
+				variants: { openai_lark: "start: SOURCE\nSOURCE: /[\\s\\S]+/" },
+			},
+		};
+
+		const enabledCaptured: CapturedRequest[] = [];
+		const rawScript = 'const q = "hello\\nworld";\nreturn await tools.memory_search({ query: q });';
+		let turn = 0;
+		const customToolSseFetch = async (input: unknown, init?: RequestInit) => {
+			const rawBody = init?.body;
+			let text: string;
+			if (typeof rawBody === "string") {
+				text = rawBody;
+			} else if (rawBody instanceof Uint8Array) {
+				const { zstdDecompressSync } = await import("node:zlib");
+				text = zstdDecompressSync(rawBody).toString("utf8");
+			} else {
+				text = "{}";
+			}
+			enabledCaptured.push({ url: String(input), body: JSON.parse(text) });
+			turn += 1;
+			const events =
+				turn === 1
+					? [
+							{
+								type: "response.output_item.added",
+								output_index: 0,
+								item: {
+									type: "custom_tool_call",
+									id: "ctc_1",
+									call_id: "call_1",
+									name: "codemode",
+									input: "",
+								},
+							},
+							{
+								type: "response.custom_tool_call_input.delta",
+								output_index: 0,
+								delta: rawScript.slice(0, 24),
+							},
+							{
+								type: "response.custom_tool_call_input.delta",
+								output_index: 0,
+								delta: rawScript.slice(24),
+							},
+							{
+								type: "response.custom_tool_call_input.done",
+								output_index: 0,
+								input: rawScript,
+							},
+							{
+								type: "response.output_item.done",
+								output_index: 0,
+								item: {
+									type: "custom_tool_call",
+									id: "ctc_1",
+									call_id: "call_1",
+									name: "codemode",
+									input: rawScript,
+									status: "completed",
+								},
+							},
+							{
+								type: "response.completed",
+								response: {
+									id: "resp_ctc_1",
+									status: "completed",
+									output: [
+										{
+											type: "custom_tool_call",
+											id: "ctc_1",
+											call_id: "call_1",
+											name: "codemode",
+											input: rawScript,
+											status: "completed",
+										},
+									],
+									usage: {
+										input_tokens: 10,
+										output_tokens: 8,
+										total_tokens: 18,
+										input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+										output_tokens_details: { reasoning_tokens: 0 },
+									},
+								},
+							},
+						]
+					: [
+							{
+								type: "response.output_item.done",
+								output_index: 0,
+								item: {
+									type: "message",
+									id: "msg_ctc_2",
+									role: "assistant",
+									content: [{ type: "output_text", text: "done", annotations: [] }],
+									status: "completed",
+								},
+							},
+							{
+								type: "response.completed",
+								response: {
+									id: "resp_ctc_2",
+									status: "completed",
+									output: [
+										{
+											type: "message",
+											id: "msg_ctc_2",
+											role: "assistant",
+											content: [{ type: "output_text", text: "done", annotations: [] }],
+											status: "completed",
+										},
+									],
+									usage: {
+										input_tokens: 12,
+										output_tokens: 2,
+										total_tokens: 14,
+										input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+										output_tokens_details: { reasoning_tokens: 0 },
+									},
+								},
+							},
+						];
+			const payload = `${events.map((event) => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`;
+			return new Response(payload, { status: 200, headers: { "content-type": "text/event-stream" } });
+		};
+
+		const enabledModel = {
+			...midConvoModel(true),
+			compat: { supportsMidConvoEffort: true, supportsOpenAIGrammarTools: true },
+		} as any;
+		const firstTurn = await streams
+			.streamSimple(
+				enabledModel,
+				{
+					systemPrompt: "You are a test harness.",
+					tools: [grammarTool],
+					messages: [userMessage("run script")],
+				} as any,
+				{
+					apiKey: "sk-test",
+					transport: "sse",
+					reasoning: "low",
+					fetch: customToolSseFetch,
+					sessionId: "grammar-enabled-test",
+				} as any,
+			)
+			.result();
+
+		expect(firstTurn.errorMessage).toBeUndefined();
+		expect(enabledCaptured).toHaveLength(1);
+		expect(enabledCaptured[0].body.tools).toEqual([
+			{
+				type: "custom",
+				name: "codemode",
+				description: "Run JavaScript in a sandbox.",
+				format: {
+					type: "grammar",
+					syntax: "lark",
+					definition: "start: SOURCE\nSOURCE: /[\\s\\S]+/",
+				},
+			},
+		]);
+		const toolCallBlock = firstTurn.content.find((block: any) => block.type === "toolCall") as any;
+		expect(toolCallBlock).toMatchObject({
+			type: "toolCall",
+			name: "codemode",
+			arguments: { code: rawScript },
+		});
+
+		const secondTurn = await streams
+			.streamSimple(
+				enabledModel,
+				{
+					systemPrompt: "You are a test harness.",
+					tools: [grammarTool],
+					messages: [
+						userMessage("run script"),
+						firstTurn,
+						{
+							role: "toolResult",
+							toolCallId: toolCallBlock.id,
+							toolName: "codemode",
+							content: [{ type: "text", text: "ok" }],
+							isError: false,
+							timestamp: Date.now(),
+						},
+					],
+				} as any,
+				{
+					apiKey: "sk-test",
+					transport: "sse",
+					reasoning: "high",
+					fetch: customToolSseFetch,
+					sessionId: "grammar-enabled-test",
+				} as any,
+			)
+			.result();
+
+		expect(secondTurn.errorMessage).toBeUndefined();
+		expect(enabledCaptured).toHaveLength(2);
+		const replayedInput = enabledCaptured[1].body.input as Array<Record<string, any>>;
+		expect(replayedInput.find((item) => item.type === "custom_tool_call")).toMatchObject({
+			type: "custom_tool_call",
+			call_id: "call_1",
+			name: "codemode",
+			input: rawScript,
+		});
+		expect(replayedInput.find((item) => item.type === "custom_tool_call_output")).toMatchObject({
+			type: "custom_tool_call_output",
+			call_id: "call_1",
+			output: "ok",
+		});
+		expect(enabledCaptured[1].body.reasoning?.effort).toBe("low");
+		expect(configurationUpdates(enabledCaptured[1].body)).toEqual(["high"]);
+
+		const disabledCaptured: CapturedRequest[] = [];
+		const disabledResult = await streams
+			.streamSimple(
+				midConvoModel(true),
+				{
+					systemPrompt: "You are a test harness.",
+					tools: [grammarTool],
+					messages: [userMessage("run script")],
+				} as any,
+				{
+					apiKey: "sk-test",
+					transport: "sse",
+					reasoning: "high",
+					fetch: cannedSseFetch(disabledCaptured),
+					sessionId: "grammar-disabled-test",
+				} as any,
+			)
+			.result();
+
+		expect(disabledResult.errorMessage).toBeUndefined();
+		expect(disabledCaptured).toHaveLength(1);
+		expect(disabledCaptured[0].body.tools?.[0]?.type).toBe("function");
+	});
+
 	it("still loads the patched module from the installed package graph", async () => {
 		const streams = await loadCliproxyCodexStreams(["cliproxyapi"]);
 		expect(typeof streams.streamSimple).toBe("function");
