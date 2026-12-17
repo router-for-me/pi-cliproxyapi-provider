@@ -276,9 +276,14 @@ export function wrapStreamForServiceTier(
 	resolveServiceTier?: (model: Model<Api>, options?: SimpleStreamOptions) => FastServiceTier | undefined,
 ): CliproxyCodexStreamSimple {
 	return (model, context, streamOptions) => {
+		const hostSystemPrompt = (context as Context & { systemPrompt?: string | string[] }).systemPrompt;
+		const compatibleContext = Array.isArray(hostSystemPrompt)
+			? { ...context, systemPrompt: hostSystemPrompt.join("\n\n") }
+			: context;
+
 		const tier = resolveServiceTier?.(model, streamOptions);
-		if (!tier) return stream(model, context, streamOptions);
-		return stream(model, context, {
+		if (!tier) return stream(model, compatibleContext, streamOptions);
+		return stream(model, compatibleContext, {
 			...streamOptions,
 			onPayload: (payload, payloadModel) =>
 				applyServiceTierPayloadHook(payload, payloadModel, tier, streamOptions?.onPayload),
