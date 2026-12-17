@@ -1118,3 +1118,18 @@ export async function resolveMappedModels(
 	}
 	return { loaded: merged, fromCache: false };
 }
+
+/** Session id used to key pi-ai's reused Codex WebSocket. */
+export function resolveSessionId(source?: {
+	sessionId?: unknown;
+	sessionManager?: { getSessionId?: () => unknown };
+}): string | undefined {
+	const fromManager = source?.sessionManager?.getSessionId?.();
+	if (typeof fromManager === "string" && fromManager.trim()) {
+		return fromManager;
+	}
+	if (typeof source?.sessionId === "string" && source.sessionId.trim()) {
+		return source.sessionId;
+	}
+	return undefined;
+}

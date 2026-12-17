@@ -62,6 +62,7 @@ import {
 	resolveIdentity,
 	resolveMappedModels,
 	resolvePauseDefault,
+	resolveSessionId,
 	saveConfigFile,
 } from "./lib.ts";
 import type { PauseController } from "./pause.ts";
@@ -834,9 +835,11 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		proactiveCompaction.setCloseWebSocketSessions(streams.closeOpenAICodexWebSocketSessions);
 		streamSimple = proactiveCompaction.wrapStreamSimple(streams.streamSimple);
 
-		pi.on("session_shutdown", () => {
+		pi.on("session_shutdown", (_event, ctx) => {
 			try {
-				streams.closeOpenAICodexWebSocketSessions();
+				const sessionId = resolveSessionId(ctx);
+				if (!sessionId) return;
+				streams.closeOpenAICodexWebSocketSessions(sessionId);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				logWarn(`failed to close Codex WebSocket sessions on shutdown: ${message}`);

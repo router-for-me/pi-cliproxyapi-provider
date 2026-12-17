@@ -1,6 +1,7 @@
 import { type Api, type AssistantMessage, createAssistantMessageEventStream, type Model } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, SettingsManager } from "@earendil-works/pi-coding-agent";
 import type { CliproxyCodexStreamSimple, CloseCodexWebSocketSessions } from "./codex-stream.ts";
+import { resolveSessionId } from "./lib.ts";
 
 export const PROACTIVE_COMPACTION_ERROR_PREFIX = "context_length_exceeded: proactive compaction threshold reached";
 
@@ -79,20 +80,7 @@ async function reloadSettings(manager: CompatibleSettingsManager): Promise<void>
 	}
 }
 
-/** Session id used to key pi-ai's reused Codex WebSocket. */
-export function resolveCompactionSessionId(source?: {
-	sessionId?: unknown;
-	sessionManager?: { getSessionId?: () => unknown };
-}): string | undefined {
-	const fromManager = source?.sessionManager?.getSessionId?.();
-	if (typeof fromManager === "string" && fromManager.trim()) {
-		return fromManager;
-	}
-	if (typeof source?.sessionId === "string" && source.sessionId.trim()) {
-		return source.sessionId;
-	}
-	return undefined;
-}
+export { resolveSessionId as resolveCompactionSessionId } from "./lib.ts";
 
 export function shouldScheduleProactiveCompaction(
 	message: AssistantMessage,
@@ -202,7 +190,7 @@ export class ProactiveCompactionController {
 			// CLIProxyAPI binds server-side Codex context to the WebSocket. Compaction
 			// only rewrites the client message list, so reuse would keep cacheRead high
 			// and retrigger proactive compaction on a now-small session.
-			this.resetWebSocketSession(resolveCompactionSessionId(ctx));
+			this.resetWebSocketSession(resolveSessionId(ctx));
 		});
 
 		pi.on("agent_settled", () => {

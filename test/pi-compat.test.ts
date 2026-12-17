@@ -574,7 +574,43 @@ describe("pi 0.82.0 compatibility", () => {
 		});
 	});
 
-	it("closes Codex WebSocket sessions on session_shutdown to allow clean process exit (Issue #26)", async () => {
+	it("closes only the shutting-down session's Codex WebSocket on session_shutdown (Issue #26)", async () => {
+		await withTempAgentDir(async () => {
+			const commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
+			const { pi, handlers } = createPiMock(commands);
+
+			const closeWebSocketSessionsMock = vi.fn();
+			const originalLoadCliproxyCodexStreams = codexStream.loadCliproxyCodexStreams;
+			const spy = vi.spyOn(codexStream, "loadCliproxyCodexStreams").mockImplementation(async (...args) => {
+				const real = await originalLoadCliproxyCodexStreams(...args);
+				return {
+					...real,
+					closeOpenAICodexWebSocketSessions: closeWebSocketSessionsMock,
+				};
+			});
+
+			try {
+				await providerExtension(pi);
+
+				const shutdownHandlers = handlers.get("session_shutdown") ?? [];
+				expect(shutdownHandlers.length).toBeGreaterThan(0);
+
+				const ctx = {
+					sessionManager: { getSessionId: () => "session-26" },
+				} as unknown as ExtensionContext;
+				for (const handler of shutdownHandlers) {
+					handler({ type: "session_shutdown", reason: "quit" }, ctx);
+				}
+
+				expect(closeWebSocketSessionsMock).toHaveBeenCalledTimes(1);
+				expect(closeWebSocketSessionsMock).toHaveBeenCalledWith("session-26");
+			} finally {
+				spy.mockRestore();
+			}
+		});
+	});
+
+	it("skips global Codex WebSocket cleanup when session_shutdown context has no sessionId", async () => {
 		await withTempAgentDir(async () => {
 			const commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
 			const { pi, handlers } = createPiMock(commands);
@@ -597,11 +633,241 @@ describe("pi 0.82.0 compatibility", () => {
 
 				for (const handler of shutdownHandlers) {
 					handler({ type: "session_shutdown", reason: "quit" }, {} as ExtensionContext);
+					handler({ type: "session_shutdown", reason: "quit" }, {
+						sessionManager: { getSessionId: () => "   " },
+					} as unknown as ExtensionContext);
 				}
 
-				expect(closeWebSocketSessionsMock).toHaveBeenCalled();
+				expect(closeWebSocketSessionsMock).not.toHaveBeenCalled();
 			} finally {
 				spy.mockRestore();
+			}
+		});
+	});
+
+	it("does not kill another session's in-flight Codex WebSocket stream on session_shutdown (Issue #61)", async () => {
+		await withTempAgentDir(async () => {
+			const sessionAId = "issue-61-session-a";
+			const sessionBId = "issue-61-session-b";
+			const socketsBySession = new Map<string, FakeSessionWebSocket>();
+			let completeSessionB!: () => void;
+
+			class FakeSessionWebSocket extends EventTarget {
+				readyState = 0;
+				closed = false;
+				closeCalls: Array<{ code?: number; reason?: string }> = [];
+
+				constructor(_url: string, _options?: unknown) {
+					super();
+					queueMicrotask(() => {
+						this.readyState = 1;
+						this.dispatchEvent(new Event("open"));
+					});
+				}
+
+				send(data: string): void {
+					const frame = JSON.parse(data) as { prompt_cache_key?: string };
+					const sessionId = frame.prompt_cache_key ?? "";
+					socketsBySession.set(sessionId, this);
+
+					if (sessionId === sessionAId) {
+						const item = {
+							type: "message",
+							id: "msg_a",
+							role: "assistant",
+							content: [{ type: "output_text", text: "session-a reply", annotations: [] }],
+							status: "completed",
+						};
+						queueMicrotask(() => {
+							this.dispatchEvent(
+								new MessageEvent("message", {
+									data: JSON.stringify({ type: "response.output_item.done", output_index: 0, item }),
+								}),
+							);
+							this.dispatchEvent(
+								new MessageEvent("message", {
+									data: JSON.stringify({
+										type: "response.completed",
+										response: { id: "resp_a", status: "completed", output: [item] },
+									}),
+								}),
+							);
+						});
+						return;
+					}
+
+					if (sessionId === sessionBId) {
+						const item = {
+							type: "message",
+							id: "msg_b",
+							role: "assistant",
+							content: [{ type: "output_text", text: "session-b reply", annotations: [] }],
+							status: "completed",
+						};
+						queueMicrotask(() => {
+							this.dispatchEvent(
+								new MessageEvent("message", {
+									data: JSON.stringify({
+										type: "response.output_item.added",
+										output_index: 0,
+										item: {
+											type: "message",
+											id: "msg_b",
+											role: "assistant",
+											content: [],
+											status: "in_progress",
+										},
+									}),
+								}),
+							);
+							this.dispatchEvent(
+								new MessageEvent("message", {
+									data: JSON.stringify({
+										type: "response.output_text.delta",
+										output_index: 0,
+										content_index: 0,
+										delta: "session-b ",
+									}),
+								}),
+							);
+						});
+						completeSessionB = () => {
+							if (this.closed) return;
+							this.dispatchEvent(
+								new MessageEvent("message", {
+									data: JSON.stringify({ type: "response.output_item.done", output_index: 0, item }),
+								}),
+							);
+							this.dispatchEvent(
+								new MessageEvent("message", {
+									data: JSON.stringify({
+										type: "response.completed",
+										response: { id: "resp_b", status: "completed", output: [item] },
+									}),
+								}),
+							);
+						};
+					}
+				}
+
+				close(code?: number, reason?: string): void {
+					if (this.closed) return;
+					this.closed = true;
+					this.closeCalls.push({ code, reason });
+					this.readyState = 3;
+					const closeEvent = Object.assign(new Event("close"), {
+						code: code ?? 1000,
+						reason: reason ?? "",
+						wasClean: true,
+					});
+					this.dispatchEvent(closeEvent);
+				}
+			}
+
+			const originalWebSocket = globalThis.WebSocket;
+			const originalTransport = process.env.CLIPROXYAPI_TRANSPORT;
+			(globalThis as unknown as { WebSocket: typeof FakeSessionWebSocket }).WebSocket = FakeSessionWebSocket;
+			process.env.CLIPROXYAPI_TRANSPORT = "websocket-cached";
+
+			const commandsA = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
+			const mockA = createPiMock(commandsA);
+			const commandsB = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
+			const mockB = createPiMock(commandsB);
+
+			try {
+				await providerExtension(mockA.pi);
+				await providerExtension(mockB.pi);
+
+				const [, providerA] = vi.mocked(mockA.pi.registerProvider).mock.calls.at(-1)!;
+				const [, providerB] = vi.mocked(mockB.pi.registerProvider).mock.calls.at(-1)!;
+				const streamA = providerA.streamSimple! as CliproxyCodexStreamSimple;
+				const streamB = providerB.streamSimple! as CliproxyCodexStreamSimple;
+
+				const model = {
+					id: "gpt-5.6-terra",
+					name: "gpt-5.6-terra",
+					provider: "cliproxyapi",
+					api: "cliproxyapi-codex-responses" as Api,
+					baseUrl: "http://127.0.0.1:8317",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 128000,
+					maxTokens: 16384,
+				} as Model<Api>;
+
+				const resultA = await streamA(
+					model,
+					normalizeContext({
+						messages: [{ role: "user", content: "hello a", timestamp: 1 }],
+					}),
+					{ apiKey: "sk-test", sessionId: sessionAId, maxRetries: 0 },
+				).result();
+				expect(resultA.stopReason).toBe("stop");
+
+				const streamBHandle = streamB(
+					model,
+					normalizeContext({
+						messages: [{ role: "user", content: "hello b", timestamp: 2 }],
+					}),
+					{ apiKey: "sk-test", sessionId: sessionBId, maxRetries: 0 },
+				);
+				let resolveTextDelta!: () => void;
+				const sawTextDelta = new Promise<void>((resolve) => {
+					resolveTextDelta = resolve;
+				});
+				const drainStreamB = (async () => {
+					for await (const event of streamBHandle) {
+						if (event.type === "text_delta") {
+							resolveTextDelta();
+						}
+					}
+				})();
+				await sawTextDelta;
+
+				const wsA = socketsBySession.get(sessionAId);
+				const wsB = socketsBySession.get(sessionBId);
+				expect(wsA).toBeDefined();
+				expect(wsB).toBeDefined();
+				expect(wsA?.closed).toBe(false);
+				expect(wsB?.closed).toBe(false);
+
+				// Shut down session A while session B is mid-stream.
+				const ctxA = {
+					sessionManager: { getSessionId: () => sessionAId },
+				} as unknown as ExtensionContext;
+				for (const handler of mockA.handlers.get("session_shutdown") ?? []) {
+					handler({ type: "session_shutdown", reason: "quit" }, ctxA);
+				}
+
+				expect(wsA?.closed).toBe(true);
+				expect(wsB?.closed).toBe(false);
+
+				completeSessionB();
+				await drainStreamB;
+				const resultB = await streamBHandle.result();
+				expect(resultB.stopReason).toBe("stop");
+				expect(resultB.errorMessage).toBeUndefined();
+				expect(resultB.content).toEqual([expect.objectContaining({ type: "text", text: "session-b reply" })]);
+
+				// Shutting down session B closes its own cached WebSocket cleanly.
+				const ctxB = {
+					sessionManager: { getSessionId: () => sessionBId },
+				} as unknown as ExtensionContext;
+				for (const handler of mockB.handlers.get("session_shutdown") ?? []) {
+					handler({ type: "session_shutdown", reason: "quit" }, ctxB);
+				}
+				expect(wsB?.closed).toBe(true);
+			} finally {
+				const cleanupStreams = await codexStream.loadCliproxyCodexStreams(["cliproxyapi"]);
+				cleanupStreams.closeOpenAICodexWebSocketSessions(sessionAId);
+				cleanupStreams.closeOpenAICodexWebSocketSessions(sessionBId);
+				(globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket = originalWebSocket;
+				if (originalTransport === undefined) {
+					delete process.env.CLIPROXYAPI_TRANSPORT;
+				} else {
+					process.env.CLIPROXYAPI_TRANSPORT = originalTransport;
+				}
 			}
 		});
 	});
